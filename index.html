@@ -919,7 +919,7 @@ html{-webkit-text-size-adjust:100%;}
   <div class="kgrid">
     <div class="kcard teal"><div class="klbl">MTBF Geral</div><div class="kval sm" id="mMTBF">—</div><div class="kunit">h entre falhas</div><div class="kico">📈</div><div id="mMTBFb"></div></div>
     <div class="kcard red"><div class="klbl">MTTR Geral</div><div class="kval sm" id="mMTTR">—</div><div class="kunit">meta ≤ 1.5h por reparo</div><div class="kico">🛠️</div><div id="mMTTRb"></div></div>
-    <div class="kcard gdk"><div class="klbl">Disponibilidade Mnt.</div><div class="kval sm" id="mDisp">—</div><div class="kunit">meta ≥ 97.8% · (T - H.Mnt) / T</div><div class="kico">✅</div><div id="mDispb"></div></div>
+    <div class="kcard gdk"><div class="klbl">Disponibilidade Mnt.</div><div class="kval sm" id="mDisp">—</div><div class="kunit">meta ≥ 97.8% · base 21h → fim de turno (cheio, desde dez/26)</div><div class="kico">✅</div><div id="mDispb"></div></div>
     <div class="kcard gray"><div class="klbl">Eventos Manutenção</div><div class="kval sm" id="mEvt">—</div><div class="kunit">falhas registradas</div><div class="kico">⚠️</div></div>
     <div class="kcard red"><div class="klbl">Horas em Reparo</div><div class="kval sm" id="mHoras">—</div><div class="kunit">horas paradas</div><div class="kico">⏳</div></div>
     <div class="kcard glt"><div class="klbl">Maior Reparo</div><div class="kval sm" id="mMax">—</div><div class="kunit">horas (pior evento)</div><div class="kico">🔴</div></div>
@@ -927,7 +927,7 @@ html{-webkit-text-size-adjust:100%;}
   <div class="st">🏭 Por Linha</div>
   <div class="ccard" style="margin-bottom:18px">
     <div class="ctit">MTBF · MTTR · Disponibilidade por Linha</div>
-    <div class="csub">Disponibilidade = (Tempo Total - Horas de Manutenção) / Tempo Total · Meta ≥ 97.8%</div>
+    <div class="csub">Disponibilidade = (Horário cheio 21h → fim de turno − H. Manutenção) / Horário cheio · desde 01/12/2026 sem descontar paradas planejadas · antes: base líquida de planejadas · Meta ≥ 97.8%</div>
     <div style="overflow-x:auto">
       <table class="tbl"><thead><tr>
         <th>Linha</th><th>Falhas</th><th>H. Reparo</th><th>MTTR (h)</th><th>H. Operando</th><th>MTBF (h)</th><th>Disponibilidade</th><th>Barra</th>
@@ -2839,6 +2839,38 @@ function updatePerdas(){
   });
 }
 
+// ═══════════ BASE DE HORAS DA MANUTENÇÃO ═══════════
+// A partir de MNT_BASE_CHEIA_DESDE: horário de fábrica CHEIO (21h → início da PFT),
+//   sem descontar paradas planejadas. Mesmos dias no KPI geral e nas linhas.
+// Antes dessa data: regra antiga preservada (desconta Fator Externo/Parada Planejada, exceto PFT).
+//   modo 'geral' → desconta nos diasValidosLinha | modo 'linha' → desconta nos diasComProducao (como era)
+const MNT_BASE_CHEIA_DESDE = '2026-12-01';
+function baseHorasMntLinha(linha, modo){
+  const dias = diasValidosLinha(linha);
+  if(!dias.size) return 0;
+  let cheio=0, antigoBruto=0;
+  dias.forEach(dia=>{
+    const h = horasDisponivelDia(dia, linha);
+    if(dia >= MNT_BASE_CHEIA_DESDE) cheio += h; else antigoBruto += h;
+  });
+  if(antigoBruto===0) return cheio;
+  const diasDesc = modo==='geral' ? dias : diasComProducao(linha);
+  const ppAntigo = fParadas.filter(d=>{
+    const dp = d.dia_prod||d.data;
+    return d.linha===linha &&
+      d.categoria==='Fator Externo/Parada Planejada' &&
+      !isParadaFinalTurno(d) &&
+      dp < MNT_BASE_CHEIA_DESDE &&
+      diasDesc.has(dp);
+  }).reduce((s,d)=>s+d.duracao/60,0);
+  return cheio + Math.max(0, antigoBruto - Math.min(ppAntigo, antigoBruto));
+}
+function baseHorasMntTotal(){
+  const srcPar = fParadas.length ? fParadas : RAW_PARADAS;
+  const linhas = [...new Set(srcPar.map(d=>d.linha).filter(Boolean))];
+  return linhas.reduce((s,l)=>s+baseHorasMntLinha(l,'geral'),0);
+}
+
 // ═══════════════════════ MANUTENÇÃO ═══════════════════════
 function updateManutencao(){
   const mnt=fParadas.filter(d=>d.categoria==='Manutenção');
@@ -2848,7 +2880,7 @@ function updateManutencao(){
   // Isso garante consistência com o KPI "Horas Totais Disponíveis" da Visão Geral e evita
   // que o horário planejado (fim de turno, manutenção programada, falta de espaço etc.)
   // infle artificialmente a base de cálculo da disponibilidade.
-  const pH=horasTotaisDisponiveis(); // total todas as linhas, já líquido de paradas planejadas
+  const pH=baseHorasMntTotal(); // dez/26+: horário cheio 21h→fim de turno | antes: regra antiga
   const nUniq=new Set(mnt.map(d=>d.evento_id||d.linha+'|'+d.inicio_orig+'|'+d.motivo)).size||1;
   const mttr=nUniq>0?repH/nUniq:0;
   const mtbf=nUniq>0?Math.max(0,pH-repH)/nUniq:pH;
@@ -2877,8 +2909,7 @@ function updateManutencao(){
   const ll=[...new Set(fParadas.map(d=>d.linha))].sort();
   document.getElementById('maintBody').innerHTML='';
   ll.forEach(l=>{
-    const pHLtotal=periodHoursPerLinha(l); // dias com apontamento de produção desta linha × horas/dia
-    const pHL=Math.max(0,pHLtotal-horasParadasProgramadasPorLinha(l)); // já líquido de parada planejada
+    const pHL=baseHorasMntLinha(l,'linha'); // dez/26+: horário cheio | antes: regra antiga
     const lm=fParadas.filter(d=>d.linha===l&&d.categoria==='Manutenção');
     const lrH=lm.reduce((s,d)=>s+d.duracao/60,0);
     // Contar eventos únicos (antes do split de turno)
@@ -2951,9 +2982,10 @@ function updateManutencao(){
   ll.forEach(l=>{
     // Bug corrigido: pHL não existia neste escopo (variável ficava presa ao loop da tabela
     // acima e causava ReferenceError, interrompendo o resto de updateManutencao() em silêncio).
-    const pHLc=Math.max(0,periodHoursPerLinha(l)-horasParadasProgramadasPorLinha(l));
+    const pHLc=baseHorasMntLinha(l,'linha');
     const lm=fParadas.filter(d=>d.linha===l&&d.categoria==='Manutenção');
-    const ln=lm.length,lrH=lm.reduce((s,d)=>s+d.duracao/60,0);
+    const ln=new Set(lm.map(d=>d.evento_id||d.linha+'|'+d.inicio_orig+'|'+d.motivo)).size; // eventos únicos (igual à tabela)
+    const lrH=lm.reduce((s,d)=>s+d.duracao/60,0);
     mttrA.push(+(ln>0?lrH/ln:0).toFixed(2));
     mtbfA.push(+(ln>0?Math.max(0,pHLc-lrH)/ln:Math.max(0,pHLc-lrH)).toFixed(2));
   });
@@ -2968,7 +3000,7 @@ function updateManutencao(){
   // Disponibilidade de Manutenção = (Horas Disponíveis da linha - horas só de Manutenção) / Horas Disponíveis
   // Igual ao cálculo da tabela — usa só categoria Manutenção, já líquido de parada planejada
   const dispA=ll.map(l=>{
-    const pHLd=Math.max(0,periodHoursPerLinha(l)-horasParadasProgramadasPorLinha(l));
+    const pHLd=baseHorasMntLinha(l,'linha');
     const lrHg=fParadas.filter(d=>d.linha===l&&d.categoria==='Manutenção').reduce((s,d)=>s+d.duracao/60,0);
     return+(pHLd>0?(Math.max(0,pHLd-lrHg)/pHLd)*100:100).toFixed(1);
   });
